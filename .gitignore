@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Drill runtime data (produced, staged, published, rejected files)
+data/
+
+# Local env
+.env

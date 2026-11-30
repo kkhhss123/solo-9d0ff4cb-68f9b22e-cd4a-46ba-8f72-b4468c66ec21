@@ -1,0 +1,94 @@
+# Local Kubernetes Job drill with Docker Compose.
+#
+#   control  - Flask control plane + night-shift console. Holds run state in
+#              memory, so it runs exactly one application process: gunicorn with
+#              --workers 1 --threads N (threads share the run registry; separate
+#              processes would not).
+#   producer - simulated Job main container: generates the reconciliation file
+#              into the shared `data` volume and reports its exit code.
+#   sidecar  - simulated sidecar: copies the produced file into the local
+#              upload directory and reports success or a simulated failure.
+#
+# The `drill-data` volume stands in for the Job pod's emptyDir: the producer
+# writes, the sidecar reads and stages, the control plane publishes. Work is
+# claimed over HTTP, so the two workers are genuinely separate processes and the
+# race/ordering behaviour survives a restart of either one.
+
+x-drill-env: &drill-env
+  DRILL_DATA_DIR: /data
+  DRILL_WORKER_TOKEN: ${DRILL_WORKER_TOKEN:-local-drill-worker}
+  # Worker loops run as their own services here, never inside the web app.
+  DRILL_SCHEDULER: "0"
+
+x-worker: &worker
+  image: recon-drill:local
+  build: .
+  restart: unless-stopped
+  volumes:
+    - drill-data:/data
+  depends_on:
+    control:
+      condition: service_healthy
+
+services:
+  control:
+    image: recon-drill:local
+    build: .
+    command:
+      - gunicorn
+      - --bind
+      - 0.0.0.0:8080
+      - --workers
+      - "1"
+      - --threads
+      - "8"
+      - --access-logfile
+      - "-"
+      - app.wsgi:app
+    environment: *drill-env
+    ports:
+      - "${DRILL_PORT:-8080}:8080"
+    volumes:
+      - drill-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/healthz', timeout=2)"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  producer:
+    <<: *worker
+    command:
+      - python
+      - -m
+      - app.worker_main
+      - --role
+      - producer
+      - --api
+      - http://control:8080
+      - --poll
+      - "0.2"
+    environment: *drill-env
+
+  sidecar:
+    <<: *worker
+    command:
+      - python
+      - -m
+      - app.worker_main
+      - --role
+      - sidecar
+      - --api
+      - http://control:8080
+      - --poll
+      - "0.2"
+    environment: *drill-env
+
+volumes:
+  drill-data:

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>夜间对账文件交付演练 · Kubernetes Job</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <div class="titles">
+    <h1>夜间对账文件交付演练</h1>
+    <p class="sub">主容器生成对账文件 · 边车上传到本地目录 · 同一轮「主容器成功 + 上传完成」才开放下载</p>
+  </div>
+  <div class="status-pill" id="conn">连接中…</div>
+</header>
+
+<main>
+  <section class="panel create">
+    <h2>启动样例 Job</h2>
+    <form id="create-form" autocomplete="off">
+      <div class="grid">
+        <label>文件名
+          <input name="filename" value="reconciliation.csv" maxlength="80">
+        </label>
+        <label>数据行数
+          <input name="lines" type="number" min="0" max="200000" value="400">
+        </label>
+        <label>完成先后
+          <select name="order">
+            <option value="main_first">先主容器退出，后边车上传</option>
+            <option value="sidecar_first">先边车上传完，后主容器退出</option>
+          </select>
+        </label>
+        <label>主容器延迟（秒）
+          <input name="main_delay" type="number" min="0" step="0.1" value="0">
+        </label>
+        <label>边车延迟（秒）
+          <input name="upload_delay" type="number" min="0" step="0.1" value="0">
+        </label>
+        <label>主容器退出码
+          <select name="main_exit_code">
+            <option value="0">0 · 成功</option>
+            <option value="1">1 · 失败</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" name="upload_fail_once">
+          模拟上传失败（首次上传失败，可重传）
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">启动 Job</button>
+        <span class="hint">同一轮内先成功退出、再完整上传才发布；失败轮次文件不发布。</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>运行记录</h2>
+      <button id="refresh" class="ghost" type="button">刷新</button>
+    </div>
+    <div id="runs" class="runs"><p class="empty">还没有运行记录。</p></div>
+  </section>
+</main>
+
+<template id="run-template">
+  <article class="run" data-phase="">
+    <div class="run-head">
+      <div>
+        <span class="run-id"></span>
+        <span class="run-file"></span>
+      </div>
+      <span class="badge"></span>
+    </div>
+    <div class="run-meta"></div>
+    <div class="run-actions"></div>
+    <details class="run-log">
+      <summary>事件日志</summary>
+      <ol></ol>
+    </details>
+  </article>
+</template>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
