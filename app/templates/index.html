@@ -48,10 +48,14 @@
           <input type="checkbox" name="upload_fail_once">
           模拟上传失败（首次上传失败，可重传）
         </label>
+        <label class="check">
+          <input type="checkbox" name="main_crash_after_produce">
+          模拟主容器崩溃（登记文件后失联，演练租约接管）
+        </label>
       </div>
       <div class="actions">
         <button type="submit" class="primary">启动 Job</button>
-        <span class="hint">同一轮内先成功退出、再完整上传才发布；失败轮次文件不发布。</span>
+        <span class="hint">同一轮内先成功退出、再完整上传才发布；失败轮次文件不发布。主容器失联超过租期后，由健康主容器复用已登记文件接管退出。</span>
       </div>
     </form>
   </section>

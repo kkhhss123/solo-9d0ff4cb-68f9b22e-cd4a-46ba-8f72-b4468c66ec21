@@ -24,6 +24,7 @@ Worker routes (token-gated, used by the simulated containers)
 -------------------------------------------------------------
 POST /api/jobs/claim-main           claim a pending main-container assignment
 POST /api/jobs/<id>/produced        report producer output + digest
+POST /api/jobs/<id>/heartbeat       renew the main-container lease
 POST /api/jobs/<id>/exit            report main-container exit code
 POST /api/jobs/claim-upload         claim an eligible upload assignment
 POST /api/jobs/<id>/upload-result   report upload success / failure / copy
@@ -61,11 +62,15 @@ def create_app(
     data_root: str | os.PathLike[str] | None = None,
     worker_token: str | None = None,
     start_scheduler: bool | None = None,
+    producer_lease_s: float | None = None,
+    upload_lease_s: float | None = None,
 ) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     root = Path(data_root) if data_root else DATA_ROOT
     token = worker_token or WORKER_TOKEN
-    store = RunStore(root)
+    store = RunStore(
+        root, producer_lease_s=producer_lease_s, upload_lease_s=upload_lease_s
+    )
     orchestrator = Orchestrator(store, app.logger)
     app.extensions["store"] = store
     app.extensions["orchestrator"] = orchestrator
@@ -134,6 +139,7 @@ def create_app(
             "main_exit_code": main_exit,
             "upload_fail_once": upload_fail_once,
             "upload_fail_remaining": 1 if upload_fail_once else 0,
+            "main_crash_after_produce": bool(body.get("main_crash_after_produce", False)),
         }
         try:
             run = store.create_run(filename=filename, lines=lines, plan=plan)
@@ -210,10 +216,23 @@ def create_app(
                 attempt_token=str(body.get("attempt_token", "")),
                 sha256=str(body.get("sha256", "")),
                 size=int(body.get("size", -1)),
+                producer_token=body.get("producer_token"),
             )
         except (TypeError, ValueError):
             return jsonify({"accepted": False, "reason": "bad size"}), 400
         orchestrator.wake()
+        return jsonify(result), (200 if result.get("accepted") else 409)
+
+    @app.post("/api/jobs/<run_id>/heartbeat")
+    def heartbeat(run_id: str):
+        """Main-container lease renewal from the current holder."""
+        require_worker()
+        body = request.get_json(silent=True) or {}
+        result = store.producer_heartbeat(
+            run_id,
+            attempt_token=str(body.get("attempt_token", "")),
+            producer_token=str(body.get("producer_token", "") or ""),
+        )
         return jsonify(result), (200 if result.get("accepted") else 409)
 
     @app.post("/api/jobs/<run_id>/exit")
@@ -225,7 +244,10 @@ def create_app(
         except (TypeError, ValueError):
             return jsonify({"accepted": False, "reason": "exit_code must be an integer"}), 400
         result = store.main_exit(
-            run_id, code, attempt_token=str(body.get("attempt_token", ""))
+            run_id,
+            code,
+            attempt_token=str(body.get("attempt_token", "")),
+            producer_token=body.get("producer_token"),
         )
         orchestrator.wake()
         return jsonify(result), (200 if result.get("accepted") else 409)

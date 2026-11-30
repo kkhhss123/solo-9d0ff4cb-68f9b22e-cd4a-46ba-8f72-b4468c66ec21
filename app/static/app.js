@@ -15,8 +15,11 @@ const PHASE_LABEL = {
 const EVENT_KIND_LABEL = {
   submitted: "提交",
   "producer-dispatched": "主容器启动",
+  "producer-takeover": "主容器接管",
+  "producer-lease-expired": "主容器租约过期",
   produced: "生成文件",
   "main-exit": "主容器退出",
+  "exit-ignored": "忽略迟到退出",
   "upload-start": "上传开始",
   "upload-done": "上传完成",
   "upload-failed": "上传失败",
@@ -168,6 +171,9 @@ function renderRun(run) {
   bits.push(`<span>第 <b>${run.attempt}</b> 轮</span>`);
   bits.push(`<span>主容器退出码 <b>${run.main_exit_code ?? "—"}</b></span>`);
   bits.push(`<span>上传次数 <b>${run.upload_attempts}</b></span>`);
+  if (run.producer_takeovers) {
+    bits.push(`<span>主容器接管 <b>${run.producer_takeovers}</b> 次</span>`);
+  }
   if (run.produced_bytes) {
     bits.push(`<span>文件 <b>${fmtBytes(run.produced_bytes)}</b></span>`);
     bits.push(`<span>sha256 <b>${fmtSha(run.produced_sha256)}</b></span>`);
@@ -236,6 +242,7 @@ $("#create-form").addEventListener("submit", async (ev) => {
     upload_delay: Number(fd.get("upload_delay") || 0),
     main_exit_code: Number(fd.get("main_exit_code") || 0),
     upload_fail_once: fd.get("upload_fail_once") === "on",
+    main_crash_after_produce: fd.get("main_crash_after_produce") === "on",
   };
   const btn = $("button[type=submit]", form);
   btn.disabled = true;

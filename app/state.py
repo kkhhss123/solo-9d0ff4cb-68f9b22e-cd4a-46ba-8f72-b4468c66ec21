@@ -19,10 +19,16 @@ Concurrency hazards handled here:
    upload) is ignored and cannot change the live run's state or file;
 3. failure isolation - a failed main container parks the run immediately, its
    artifacts are quarantined and never published, and a rerun starts a fresh
-   attempt with a new token so old results are rejected.
+   attempt with a new token so old results are rejected;
+4. lost main containers - a holder that stops heartbeating past its lease
+   loses the assignment; a healthy container takes over the same attempt,
+   reuses the already-registered file (finished and in-flight uploads stay
+   valid) and performs the planned exit step, while the replaced holder's
+   late reports are rejected.
 
 Every attempt gets an unguessable ``attempt_token``; every upload gets its own
-``upload_token``. A result must echo both, otherwise it is dropped.
+``upload_token``; every main-container lease gets a ``producer_token``. A
+result must echo the relevant tokens, otherwise it is dropped.
 
 The module is thread-safe: one RLock per run plus a store-wide RLock. The API
 request handlers are the only writers; container workers interact via the API.
@@ -64,8 +70,11 @@ _CHUNK = 64 * 1024
 # many seconds and treated as a failed upload (operator may retry).
 UPLOAD_LEASE_S = 120.0
 
-# A main-container assignment whose process dies before reporting is reclaimed
-# after this many seconds, so a crashed producer cannot park a run forever.
+# A main-container assignment whose holder stops heartbeating is reclaimed
+# after this many seconds, so a crashed producer cannot park a run forever —
+# including the window *after* it registered its file and *before* it reported
+# its exit. A live holder renews the lease with heartbeats, so a slow but
+# healthy main container keeps its assignment past any single lease period.
 PRODUCER_LEASE_S = 180.0
 
 
@@ -142,6 +151,13 @@ class Run:
     attempt_token: Optional[str] = None
     producer_claimed: bool = False
     producer_claimed_at: Optional[float] = None
+    # Token of the *current* main-container lease holder. Reissued on every
+    # claim, so a replaced (crashed/partitioned) holder's late reports are
+    # rejected even though the attempt token stays valid for the takeover.
+    producer_token: Optional[str] = None
+    # Last sign of life from the holder (claim time counts as the first one).
+    producer_heartbeat_at: Optional[float] = None
+    producer_takeovers: int = 0
     sidecar_claimed: bool = False
     retry_armed: bool = False
     file_ready: bool = False
@@ -228,6 +244,7 @@ class Run:
             "file_ready": self.file_ready,
             "main_exit_code": self.main_exit_code,
             "main_failed": self.main_failed,
+            "producer_takeovers": self.producer_takeovers,
             "uploaded": self.uploaded,
             "uploading": self.upload_token is not None,
             "upload_attempts": self.upload_attempts,
@@ -260,7 +277,13 @@ class RunStore:
         data/rejected/<run_id>/attempt-<n>/<filename>   quarantined failed files
     """
 
-    def __init__(self, root: str | os.PathLike[str]):
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        *,
+        producer_lease_s: Optional[float] = None,
+        upload_lease_s: Optional[float] = None,
+    ):
         self.root = Path(root)
         self.runs_dir = self.root / "runs"
         self.uploads_dir = self.root / "uploads"
@@ -273,6 +296,18 @@ class RunStore:
             self.rejected_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+        # Leases are instance-level so tests and the compose demo can shorten
+        # them (env var > explicit default constant) without monkeypatching.
+        self.producer_lease_s = float(
+            producer_lease_s
+            if producer_lease_s is not None
+            else os.environ.get("DRILL_PRODUCER_LEASE_S", PRODUCER_LEASE_S)
+        )
+        self.upload_lease_s = float(
+            upload_lease_s
+            if upload_lease_s is not None
+            else os.environ.get("DRILL_UPLOAD_LEASE_S", UPLOAD_LEASE_S)
+        )
         self._runs: dict[str, Run] = {}
         self._lock = threading.RLock()
 
@@ -321,7 +356,13 @@ class RunStore:
 
     # -- producer (main container) --------------------------------------
     def claim_producer(self) -> Optional[dict[str, Any]]:
-        """Atomically hand out one pending main-container assignment."""
+        """Atomically hand out one pending main-container assignment.
+
+        If the previous holder registered the file and then vanished, the new
+        holder takes over the *same* attempt: the job is marked ``resume`` so
+        the worker reuses the registered source file and only performs the
+        planned exit step. Uploads already finished or in flight are untouched.
+        """
         with self._lock:
             runs = list(self._runs.values())
         for run in runs:
@@ -336,13 +377,31 @@ class RunStore:
                     continue
                 if not run.attempt_token:
                     continue
+                now = time.monotonic()
                 run.producer_claimed = True
-                run.producer_claimed_at = time.monotonic()
-                run.log("producer-dispatched", f"main container for attempt {run.attempt} started")
+                run.producer_claimed_at = now
+                run.producer_heartbeat_at = now
+                run.producer_token = new_token()
+                resume = run.file_ready
+                if resume:
+                    run.producer_takeovers += 1
+                    run.log(
+                        "producer-takeover",
+                        f"healthy main container took over attempt {run.attempt}; "
+                        "reusing the registered file and continuing the planned exit step",
+                    )
+                else:
+                    run.log(
+                        "producer-dispatched",
+                        f"main container for attempt {run.attempt} started",
+                    )
                 return {
                     "run_id": run.run_id,
                     "attempt": run.attempt,
                     "attempt_token": run.attempt_token,
+                    "producer_token": run.producer_token,
+                    "resume": resume,
+                    "heartbeat_interval": max(0.2, self.producer_lease_s / 3.0),
                     "filename": run.filename,
                     "lines": run.lines,
                     "producer_path": str(self.producer_path(run)),
@@ -351,22 +410,73 @@ class RunStore:
         return None
 
     def _expire_producer_lease(self, run: Run) -> None:
-        """Let a healthy producer pick the run up if the assigned one vanished.
+        """Reclaim the assignment when the holder goes silent past the lease.
 
-        The attempt token is unchanged, so a zombie producer that wakes up later
-        still passes the token check; registering the same deterministic file
-        twice is idempotent, and the second exit report is rejected. This only
-        prevents a crashed producer from parking the run indefinitely.
+        This also covers a holder that *already registered its file*: the
+        attempt, the registered file, a finished upload and any in-flight
+        upload all stay valid — only the right to report exits moves to a
+        healthy container. A live holder heartbeats, so a slow main container
+        is never reclaimed while it is still reporting in.
         """
-        if not run.producer_claimed or run.producer_claimed_at is None:
+        if not run.producer_claimed:
             return
-        if run.file_ready or run.main_exit_code is not None:
+        last_seen = (
+            run.producer_heartbeat_at
+            if run.producer_heartbeat_at is not None
+            else run.producer_claimed_at
+        )
+        if last_seen is None:
             return
-        if time.monotonic() - run.producer_claimed_at < PRODUCER_LEASE_S:
+        if time.monotonic() - last_seen < self.producer_lease_s:
             return
-        run.log("producer-lease-expired", "main container did not report; assignment reclaimed")
+        run.log(
+            "producer-lease-expired",
+            f"main container silent for more than {self.producer_lease_s:.0f}s; "
+            "assignment reclaimed"
+            + ("; registered file kept for the takeover" if run.file_ready else ""),
+        )
         run.producer_claimed = False
         run.producer_claimed_at = None
+        run.producer_token = None
+        run.producer_heartbeat_at = None
+
+    def producer_heartbeat(
+        self,
+        run_id: str,
+        *,
+        attempt_token: str,
+        producer_token: str,
+    ) -> dict[str, Any]:
+        """Renew the current holder's lease. Rejected heartbeats tell the
+        caller it has been replaced and must abandon the job quietly."""
+        run = self.get(run_id)
+        if run is None:
+            return {"accepted": False, "reason": "unknown run"}
+        with run.lock:
+            if not attempt_token or not secrets.compare_digest(
+                attempt_token, run.attempt_token or ""
+            ):
+                return {"accepted": False, "reason": "stale attempt"}
+            if not self._producer_token_matches(run, producer_token):
+                return {"accepted": False, "reason": "superseded producer"}
+            if run.is_terminal or run.main_failed or run.main_exit_code is not None:
+                return {"accepted": False, "reason": "run is no longer accepting heartbeats"}
+            run.producer_heartbeat_at = time.monotonic()
+            return {"accepted": True}
+
+    @staticmethod
+    def _producer_token_matches(run: Run, producer_token: Optional[str]) -> bool:
+        """A caller that identifies as a lease holder must be the current one.
+
+        ``producer_token=None`` means the caller never claimed one (the
+        operator's manual exit fallback, older tests); those callers keep the
+        historical attempt-token-only behaviour. Workers always present one.
+        """
+        if producer_token is None:
+            return True
+        if not producer_token or run.producer_token is None:
+            return False
+        return secrets.compare_digest(producer_token, run.producer_token)
 
     def register_produced(
         self,
@@ -375,6 +485,7 @@ class RunStore:
         attempt_token: str,
         sha256: str,
         size: int,
+        producer_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Main container reports that it finished writing its output file.
 
@@ -386,12 +497,17 @@ class RunStore:
         if run is None:
             return {"accepted": False, "reason": "unknown run"}
         with run.lock:
-            if run.is_terminal or run.main_failed or run.main_exit_code is not None:
-                return {"accepted": False, "reason": "run is no longer accepting output"}
+            # Identify the caller before state checks so a replaced holder's
+            # late report is classified precisely ("stale producer") even when
+            # the run has already moved on or terminated.
             if not attempt_token or not secrets.compare_digest(
                 attempt_token, run.attempt_token or ""
             ):
                 return {"accepted": False, "reason": "stale attempt"}
+            if not self._producer_token_matches(run, producer_token):
+                return {"accepted": False, "reason": "stale producer"}
+            if run.is_terminal or run.main_failed or run.main_exit_code is not None:
+                return {"accepted": False, "reason": "run is no longer accepting output"}
             path = self.producer_path(run)
             if not path.is_file():
                 return {"accepted": False, "reason": "producer file missing"}
@@ -417,24 +533,36 @@ class RunStore:
             return {"accepted": True, "reason": "registered"}
 
     def main_exit(
-        self, run_id: str, exit_code: int, *, attempt_token: str
+        self,
+        run_id: str,
+        exit_code: int,
+        *,
+        attempt_token: str,
+        producer_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Record the main container exit.
 
         Failure parks the run in MAIN_FAILED and quarantines its artifacts at
         once. Success publishes immediately if the upload already completed,
-        otherwise the run waits for the sidecar.
+        otherwise the run waits for the sidecar. A late exit report from a
+        replaced lease holder is ignored (``stale producer``).
         """
         run = self.get(run_id)
         if run is None:
             return {"accepted": False, "reason": "unknown run"}
         with run.lock:
-            if run.is_terminal or run.main_failed:
-                return {"accepted": False, "reason": "run already failed"}
             if not attempt_token or not secrets.compare_digest(
                 attempt_token, run.attempt_token or ""
             ):
                 return {"accepted": False, "reason": "stale attempt"}
+            if not self._producer_token_matches(run, producer_token):
+                run.log(
+                    "exit-ignored",
+                    "late exit report from a replaced main container; ignored",
+                )
+                return {"accepted": False, "reason": "stale producer"}
+            if run.is_terminal or run.main_failed:
+                return {"accepted": False, "reason": "run is already terminal"}
             if run.main_exit_code is not None:
                 return {"accepted": False, "reason": "exit already recorded"}
             code = int(exit_code)
@@ -445,6 +573,12 @@ class RunStore:
                 self._fail_attempt(run, "main container exited 0 without a complete file", -1)
                 return {"accepted": True, "phase": run.phase.value}
             run.main_exit_code = 0
+            # The exit is recorded; the holder's lease is done, so later lease
+            # sweeps have nothing to reclaim for this attempt.
+            run.producer_claimed = False
+            run.producer_claimed_at = None
+            run.producer_token = None
+            run.producer_heartbeat_at = None
             run.log("main-exit", "main container exited 0")
             if run.uploaded:
                 self._publish(run)
@@ -462,6 +596,10 @@ class RunStore:
         run.uploaded = False
         run.retry_armed = False
         run.sidecar_claimed = False
+        run.producer_claimed = False
+        run.producer_claimed_at = None
+        run.producer_token = None
+        run.producer_heartbeat_at = None
         run.log("main-exit", f"main container failed: {reason}")
         self._quarantine(run)
         self._discard_staging(run)
@@ -564,7 +702,7 @@ class RunStore:
         """
         if run.upload_token is None or run.upload_token_at is None:
             return
-        if time.monotonic() - run.upload_token_at < UPLOAD_LEASE_S:
+        if time.monotonic() - run.upload_token_at < self.upload_lease_s:
             return
         run.log("upload-lease-expired", "sidecar did not report within the lease; reclamation")
         run.upload_token = None
@@ -779,6 +917,8 @@ class RunStore:
             run.retry_armed = False
             run.producer_claimed = False
             run.producer_claimed_at = None
+            run.producer_token = None
+            run.producer_heartbeat_at = None
             run.sidecar_claimed = False
             run.file_ready = False
             run.produced_path = None

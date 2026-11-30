@@ -8,12 +8,13 @@ The drill runs the same worker code in two deployment modes:
 * **in-process** - the same loops run as daemon threads inside Flask, using a
   direct store client, so a plain ``flask run`` and the tests need no containers.
 
-Both clients expose the same five operations, so the container logic is written
+Both clients expose the same six operations, so the container logic is written
 once:
 
     claim_main()                         -> job or None
-    report_produced(run_id, token, sha, size)
-    report_exit(run_id, token, exit_code)
+    report_produced(run_id, tokens, sha, size)
+    report_exit(run_id, tokens, exit_code)
+    report_heartbeat(run_id, tokens)     -> renews the main-container lease
     claim_upload()                       -> job or None
     report_upload_result(job, success, error)
 
@@ -21,6 +22,14 @@ The producer generates the reconciliation file itself and writes it to the
 attempt directory (the shared volume). The sidecar copies that file to the
 local upload directory, streaming and verifying it, exactly like a real
 uploader would.
+
+Takeover: a main-container job carries a ``producer_token`` identifying the
+current lease holder plus a ``resume`` flag. When ``resume`` is set, a previous
+holder registered the file and then vanished; the new holder must NOT rewrite
+the file (a finished or in-flight sidecar upload depends on those exact bytes)
+and only performs the planned exit step. While waiting to exit, the holder
+heartbeats; a rejected heartbeat means it has been replaced and it abandons
+the job without reporting anything further.
 """
 
 from __future__ import annotations
@@ -51,10 +60,22 @@ def log(role: str, message: str) -> None:
 class Client(Protocol):
     def claim_main(self) -> Optional[dict[str, Any]]: ...
     def report_produced(
-        self, run_id: str, attempt_token: str, sha256: str, size: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        sha256: str,
+        size: int,
     ) -> dict[str, Any]: ...
     def report_exit(
-        self, run_id: str, attempt_token: str, exit_code: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        exit_code: int,
+    ) -> dict[str, Any]: ...
+    def report_heartbeat(
+        self, run_id: str, attempt_token: str, producer_token: Optional[str]
     ) -> dict[str, Any]: ...
     def claim_upload(self) -> Optional[dict[str, Any]]: ...
     def report_upload_result(
@@ -72,16 +93,41 @@ class StoreClient:
         return self.store.claim_producer()
 
     def report_produced(
-        self, run_id: str, attempt_token: str, sha256: str, size: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        sha256: str,
+        size: int,
     ) -> dict[str, Any]:
         return self.store.register_produced(
-            run_id, attempt_token=attempt_token, sha256=sha256, size=size
+            run_id,
+            attempt_token=attempt_token,
+            sha256=sha256,
+            size=size,
+            producer_token=producer_token,
         )
 
     def report_exit(
-        self, run_id: str, attempt_token: str, exit_code: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        exit_code: int,
     ) -> dict[str, Any]:
-        return self.store.main_exit(run_id, exit_code, attempt_token=attempt_token)
+        return self.store.main_exit(
+            run_id,
+            exit_code,
+            attempt_token=attempt_token,
+            producer_token=producer_token,
+        )
+
+    def report_heartbeat(
+        self, run_id: str, attempt_token: str, producer_token: Optional[str]
+    ) -> dict[str, Any]:
+        return self.store.producer_heartbeat(
+            run_id, attempt_token=attempt_token, producer_token=producer_token or ""
+        )
 
     def claim_upload(self) -> Optional[dict[str, Any]]:
         job = self.store.claim_sidecar()
@@ -156,21 +202,48 @@ class ApiClient:
         return self._request("POST", "/api/jobs/claim-main").get("job")
 
     def report_produced(
-        self, run_id: str, attempt_token: str, sha256: str, size: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        sha256: str,
+        size: int,
     ) -> dict[str, Any]:
         return self._request(
             "POST",
             f"/api/jobs/{run_id}/produced",
-            {"attempt_token": attempt_token, "sha256": sha256, "size": size},
+            {
+                "attempt_token": attempt_token,
+                "producer_token": producer_token,
+                "sha256": sha256,
+                "size": size,
+            },
         )
 
     def report_exit(
-        self, run_id: str, attempt_token: str, exit_code: int
+        self,
+        run_id: str,
+        attempt_token: str,
+        producer_token: Optional[str],
+        exit_code: int,
     ) -> dict[str, Any]:
         return self._request(
             "POST",
             f"/api/jobs/{run_id}/exit",
-            {"attempt_token": attempt_token, "exit_code": exit_code},
+            {
+                "attempt_token": attempt_token,
+                "producer_token": producer_token,
+                "exit_code": exit_code,
+            },
+        )
+
+    def report_heartbeat(
+        self, run_id: str, attempt_token: str, producer_token: Optional[str]
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/jobs/{run_id}/heartbeat",
+            {"attempt_token": attempt_token, "producer_token": producer_token},
         )
 
     def claim_upload(self) -> Optional[dict[str, Any]]:
@@ -245,39 +318,90 @@ def write_file_atomically(path: str | os.PathLike[str], data: bytes) -> None:
 
 
 def producer_handle(client: Client, job: dict[str, Any], stop: threading.Event) -> None:
-    """One main-container execution: generate, report, hold, exit."""
+    """One main-container execution: generate, report, hold, exit.
+
+    A ``resume`` job skips generation entirely: the registered file is reused
+    as-is and only the planned exit step (delay + exit code) is performed, so
+    bytes the sidecar may already be copying are never rewritten.
+    """
     run_id = job["run_id"]
     token = job["attempt_token"]
+    producer_token = job.get("producer_token")
     attempt = int(job["attempt"])
     plan = job.get("plan") or {}
-    filename = job["filename"]
-    lines = int(job.get("lines", 0))
-    log("producer", f"run {run_id} attempt {attempt}: generating {filename} ({lines} rows)")
+    heartbeat = float(job.get("heartbeat_interval", 0) or 0)
 
-    produce_delay = float(plan.get("produce_delay", 0) or 0)
-    if produce_delay > 0:
-        stop.wait(produce_delay)
+    def wait_with_heartbeat(seconds: float) -> bool:
+        """Wait out a delay while renewing the lease.
 
-    data = render_reconciliation(run_id=run_id, attempt=attempt, lines=lines)
-    try:
-        write_file_atomically(job["producer_path"], data)
-    except OSError as exc:
-        log("producer", f"run {run_id}: write failed: {exc}")
-        client.report_exit(run_id, token, 1)
-        return
+        Returns False when the job must be abandoned: either the worker is
+        stopping, or the control plane rejected a heartbeat because this
+        holder was replaced (its late exit report would be ignored anyway).
+        """
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            slice_s = min(remaining, heartbeat) if heartbeat > 0 else remaining
+            if stop.wait(slice_s):
+                return False
+            if heartbeat > 0 and deadline - time.monotonic() > 0:
+                hb = client.report_heartbeat(run_id, token, producer_token)
+                if not hb.get("accepted"):
+                    log(
+                        "producer",
+                        f"run {run_id}: heartbeat rejected ({hb.get('reason')}); "
+                        "another container holds the run, abandoning quietly",
+                    )
+                    return False
 
-    digest = hashlib.sha256(data).hexdigest()
-    result = client.report_produced(run_id, token, digest, len(data))
-    if not result.get("accepted"):
-        log("producer", f"run {run_id}: produced report rejected: {result.get('reason')}")
-        return
-    log("producer", f"run {run_id}: wrote {len(data)} bytes sha256 {digest[:12]}...")
+    if job.get("resume"):
+        log(
+            "producer",
+            f"run {run_id} attempt {attempt}: takeover; reusing the registered "
+            "file and continuing the planned exit step",
+        )
+    else:
+        filename = job["filename"]
+        lines = int(job.get("lines", 0))
+        log("producer", f"run {run_id} attempt {attempt}: generating {filename} ({lines} rows)")
+
+        produce_delay = float(plan.get("produce_delay", 0) or 0)
+        if produce_delay > 0 and not wait_with_heartbeat(produce_delay):
+            return
+
+        data = render_reconciliation(run_id=run_id, attempt=attempt, lines=lines)
+        try:
+            write_file_atomically(job["producer_path"], data)
+        except OSError as exc:
+            log("producer", f"run {run_id}: write failed: {exc}")
+            client.report_exit(run_id, token, producer_token, 1)
+            return
+
+        digest = hashlib.sha256(data).hexdigest()
+        result = client.report_produced(run_id, token, producer_token, digest, len(data))
+        if not result.get("accepted"):
+            log("producer", f"run {run_id}: produced report rejected: {result.get('reason')}")
+            return
+        log("producer", f"run {run_id}: wrote {len(data)} bytes sha256 {digest[:12]}...")
+
+        if plan.get("main_crash_after_produce"):
+            # Simulated crash: the holder vanishes right after registering the
+            # file - no exit report, no heartbeats. The lease expires and a
+            # healthy container takes over the attempt.
+            log(
+                "producer",
+                f"run {run_id}: SIMULATED CRASH after registering the file; "
+                "no exit report, lease left to expire",
+            )
+            return
 
     main_delay = float(plan.get("main_delay", 0) or 0)
-    if main_delay > 0:
-        stop.wait(main_delay)
+    if main_delay > 0 and not wait_with_heartbeat(main_delay):
+        return
     exit_code = int(plan.get("main_exit_code", 0) or 0)
-    result = client.report_exit(run_id, token, exit_code)
+    result = client.report_exit(run_id, token, producer_token, exit_code)
     log(
         "producer",
         f"run {run_id} attempt {attempt}: exited {exit_code} "

@@ -19,6 +19,11 @@ x-drill-env: &drill-env
   DRILL_WORKER_TOKEN: ${DRILL_WORKER_TOKEN:-local-drill-worker}
   # Worker loops run as their own services here, never inside the web app.
   DRILL_SCHEDULER: "0"
+  # Main-container lease: a holder that goes silent (crash after registering
+  # the file, killed container, ...) loses the assignment after this many
+  # seconds and a healthy producer takes over, reusing the registered file.
+  # Short on purpose so the takeover drill is watchable; raise for production.
+  DRILL_PRODUCER_LEASE_S: ${DRILL_PRODUCER_LEASE_S:-15}
 
 x-worker: &worker
   image: recon-drill:local

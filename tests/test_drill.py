@@ -419,16 +419,26 @@ def test_worker_api_requires_token_and_round_trips(make_app, tmp_path):
         store = app.extensions["store"]
         path = job["producer_path"]
         run = store.get(created["run_id"])
+        assert job["producer_token"] and job["resume"] is False
         data = render_reconciliation(run_id=run.run_id, attempt=run.attempt, lines=run.lines)
         import pathlib
 
         pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(path).write_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
-        assert good.report_produced(run.run_id, job["attempt_token"], digest, len(data))[
+        assert good.report_produced(
+            run.run_id, job["attempt_token"], job["producer_token"], digest, len(data)
+        )["accepted"]
+        # Heartbeat renews the lease; a bogus holder token is rejected.
+        assert good.report_heartbeat(run.run_id, job["attempt_token"], job["producer_token"])[
             "accepted"
         ]
-        assert good.report_exit(run.run_id, job["attempt_token"], 0)["accepted"]
+        assert not good.report_heartbeat(run.run_id, job["attempt_token"], "bogus")[
+            "accepted"
+        ]
+        assert good.report_exit(run.run_id, job["attempt_token"], job["producer_token"], 0)[
+            "accepted"
+        ]
 
         upload = good.claim_upload()
         assert upload is not None
@@ -526,3 +536,260 @@ def test_worker_endpoints_reject_missing_token(make_app):
         client.post(f"/api/jobs/{created['run_id']}/exit", json={"exit_code": 0}).status_code
         == 401
     )
+    assert client.post(f"/api/jobs/{created['run_id']}/heartbeat", json={}).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Main-container takeover: crash after registering the file
+# ---------------------------------------------------------------------------
+@pytest.fixture()
+def lease_store(tmp_path):
+    """A store with a 30s producer lease tests can fast-forward past."""
+    return RunStore(tmp_path / "lease-store", producer_lease_s=30.0)
+
+
+def _claim_main(store, run):
+    job = store.claim_producer()
+    assert job is not None and job["run_id"] == run.run_id
+    return job
+
+
+def _expire_producer(store, run):
+    """Fast-forward: the holder's last sign of life is now older than the lease."""
+    run.producer_heartbeat_at = time.monotonic() - store.producer_lease_s - 1
+
+
+def test_takeover_reuses_registered_file_and_publishes(lease_store):
+    store = lease_store
+    run = _make_run(store, plan={"order": "main_first"})
+    job1 = _claim_main(store, run)
+    digest, size = _produce(store, run)  # registered, then the holder "crashes"
+
+    # No takeover while the lease is still valid.
+    assert store.claim_producer() is None
+    _expire_producer(store, run)
+
+    job2 = _claim_main(store, run)
+    assert job2["resume"] is True
+    assert job2["attempt"] == job1["attempt"] == 1
+    assert job2["attempt_token"] == job1["attempt_token"]  # same attempt
+    assert job2["producer_token"] != job1["producer_token"]  # new holder
+    assert run.producer_takeovers == 1
+    assert run.file_ready and run.produced_sha256 == digest  # file kept, not regenerated
+
+    # The takeover holder performs the planned exit step; the run then proceeds
+    # exactly like a normal one.
+    out = store.main_exit(
+        run.run_id, 0, attempt_token=job2["attempt_token"], producer_token=job2["producer_token"]
+    )
+    assert out["accepted"] and run.main_exit_code == 0
+    up = store.claim_sidecar()
+    _stage(store, up, store.producer_path(run).read_bytes())
+    assert store.complete_upload(up, success=True)["accepted"]
+    assert run.downloadable and run.attempt == 1
+    assert run.published_sha256 == digest
+    published_digest, published_size = sha256_file(run.published_path)
+    assert (published_digest, published_size) == (digest, size)
+
+
+def test_takeover_keeps_completed_upload(lease_store):
+    """Upload finished before the crash: the copy stays valid across takeover."""
+    store = lease_store
+    run = _make_run(store)  # sidecar_first
+    _claim_main(store, run)
+    _produce(store, run)
+    up = store.claim_sidecar()
+    _stage(store, up, store.producer_path(run).read_bytes())
+    assert store.complete_upload(up, success=True)["accepted"]
+    assert run.phase.value == "awaiting_main" and run.uploaded
+
+    _expire_producer(store, run)
+    job2 = _claim_main(store, run)
+    assert job2["resume"] is True
+    assert run.uploaded  # completed copy untouched by the takeover
+    store.main_exit(
+        run.run_id, 0, attempt_token=job2["attempt_token"], producer_token=job2["producer_token"]
+    )
+    assert run.downloadable  # published from the pre-crash upload
+
+
+def test_takeover_lets_inflight_upload_finish(lease_store):
+    """An upload in flight at crash time keeps its token and completes normally."""
+    store = lease_store
+    run = _make_run(store)  # sidecar_first
+    _claim_main(store, run)
+    _produce(store, run)
+    up = store.claim_sidecar()
+    assert up is not None  # in flight, not yet reported
+
+    _expire_producer(store, run)
+    job2 = _claim_main(store, run)
+    assert job2["resume"] is True
+    assert run.upload_token == up.upload_token  # in-flight upload not disturbed
+
+    _stage(store, up, store.producer_path(run).read_bytes())
+    out = store.complete_upload(up, success=True)
+    assert out["accepted"] and run.uploaded
+    store.main_exit(
+        run.run_id, 0, attempt_token=job2["attempt_token"], producer_token=job2["producer_token"]
+    )
+    assert run.downloadable
+
+
+def test_late_reports_from_replaced_holder_are_ignored(lease_store):
+    store = lease_store
+    run = _make_run(store, plan={"order": "main_first"})
+    job1 = _claim_main(store, run)
+    _produce(store, run)
+    _expire_producer(store, run)
+    job2 = _claim_main(store, run)
+
+    # The crashed holder wakes up and reports late: exit is rejected...
+    late = store.main_exit(
+        run.run_id, 0, attempt_token=job1["attempt_token"], producer_token=job1["producer_token"]
+    )
+    assert late["accepted"] is False and late["reason"] == "stale producer"
+    assert run.main_exit_code is None and not run.is_terminal
+    # ...and so is a late produced-report under its token.
+    late_produced = store.register_produced(
+        run.run_id,
+        attempt_token=job1["attempt_token"],
+        sha256=run.produced_sha256,
+        size=run.produced_bytes,
+        producer_token=job1["producer_token"],
+    )
+    assert late_produced["accepted"] is False and late_produced["reason"] == "stale producer"
+    # Its heartbeat is rejected too, which is how a worker learns to give up.
+    hb = store.producer_heartbeat(
+        run.run_id, attempt_token=job1["attempt_token"], producer_token=job1["producer_token"]
+    )
+    assert hb["accepted"] is False and hb["reason"] == "superseded producer"
+
+    # The current holder's exit still lands; afterwards even a replayed late
+    # exit from the zombie is reported as stale, not "already recorded".
+    assert store.main_exit(
+        run.run_id, 0, attempt_token=job2["attempt_token"], producer_token=job2["producer_token"]
+    )["accepted"]
+    replay = store.main_exit(
+        run.run_id, 1, attempt_token=job1["attempt_token"], producer_token=job1["producer_token"]
+    )
+    assert replay["accepted"] is False and replay["reason"] == "stale producer"
+    assert run.main_exit_code == 0
+
+
+def test_heartbeat_keeps_slow_main_past_a_lease(lease_store):
+    """A live holder is never reclaimed, even when the exit wait exceeds a lease."""
+    store = lease_store
+    run = _make_run(store, plan={"order": "main_first", "main_delay": 95})
+    job = _claim_main(store, run)
+    lease = store.producer_lease_s
+
+    # Simulate 3+ lease periods of slow work: each heartbeat lands well inside
+    # the lease window, so the assignment is never reclaimed.
+    for _ in range(8):
+        run.producer_heartbeat_at = time.monotonic() - lease / 2
+        assert store.claim_producer() is None  # still held, no takeover
+        hb = store.producer_heartbeat(
+            run.run_id,
+            attempt_token=job["attempt_token"],
+            producer_token=job["producer_token"],
+        )
+        assert hb["accepted"]
+    assert run.producer_takeovers == 0
+
+    # Once the holder really goes silent past the lease, reclamation happens.
+    _expire_producer(store, run)
+    job2 = _claim_main(store, run)
+    assert job2["producer_token"] != job["producer_token"]
+
+
+def test_failed_exit_after_takeover_allows_rerun(lease_store):
+    """The takeover holder runs the *planned* exit step - including a failing
+    exit code, which must leave the run rerunnable."""
+    store = lease_store
+    run = _make_run(store, plan={"order": "main_first", "main_exit_code": 1})
+    _claim_main(store, run)
+    _produce(store, run)
+    _expire_producer(store, run)
+    job2 = _claim_main(store, run)
+    assert job2["resume"] is True
+
+    store.main_exit(
+        run.run_id,
+        int(run.plan["main_exit_code"]),
+        attempt_token=job2["attempt_token"],
+        producer_token=job2["producer_token"],
+    )
+    assert run.phase.value == "main_failed" and run.can_rerun
+    assert store.rerun(run.run_id)["accepted"] and run.attempt == 2
+
+
+def test_crash_before_registering_restarts_normally(lease_store):
+    """Crash *before* the file is registered: the next holder regenerates."""
+    store = lease_store
+    run = _make_run(store, plan={"order": "main_first"})
+    job1 = _claim_main(store, run)
+    assert job1["resume"] is False
+    _expire_producer(store, run)  # nothing registered; holder vanishes
+    job2 = _claim_main(store, run)
+    assert job2["resume"] is False  # full generation, not a takeover
+    assert run.producer_takeovers == 0
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: crash knob + takeover through the real app and in-process workers
+# ---------------------------------------------------------------------------
+def test_end_to_end_crash_after_produce_then_takeover(make_app):
+    app = make_app()
+    app.extensions["store"].producer_lease_s = 1.0
+    client = app.test_client()
+    created = client.post(
+        "/api/runs",
+        json={
+            "order": "sidecar_first",
+            "lines": 30,
+            "main_crash_after_produce": True,
+            "main_exit_code": 0,
+        },
+    ).get_json()
+    run_id = created["run_id"]
+
+    # The holder registers the file, the sidecar uploads it, then the holder
+    # "crashes" before reporting its exit.
+    mid = wait_for(
+        client, run_id, lambda r: r["phase"] == "awaiting_main" and r["uploaded"]
+    )
+    assert mid["main_exit_code"] is None and mid["downloadable"] is False
+    produced_sha = mid["produced_sha256"]
+
+    # The lease expires, a healthy main container takes over attempt 1, reuses
+    # the registered file and performs the planned exit -> published.
+    final = wait_for(client, run_id, phase_is("published"), timeout=15.0)
+    assert final["attempt"] == 1
+    assert final["producer_takeovers"] == 1
+    assert final["published_sha256"] == produced_sha
+    kinds = [e["kind"] for e in final["events"]]
+    assert "producer-lease-expired" in kinds and "producer-takeover" in kinds
+
+    resp = client.get(final["download_url"])
+    assert resp.status_code == 200
+    assert hashlib.sha256(resp.data).hexdigest() == produced_sha
+
+
+def test_end_to_end_slow_main_with_heartbeats_is_not_taken_over(make_app):
+    """main_delay spans several leases, but heartbeats keep the assignment."""
+    app = make_app()
+    app.extensions["store"].producer_lease_s = 0.8
+    client = app.test_client()
+    created = client.post(
+        "/api/runs",
+        json={"order": "main_first", "lines": 20, "main_delay": 2.5},
+    ).get_json()
+    run_id = created["run_id"]
+
+    final = wait_for(client, run_id, phase_is("published"), timeout=15.0)
+    assert final["attempt"] == 1
+    assert final["producer_takeovers"] == 0  # never reclaimed while heartbeating
+    assert not any(e["kind"] == "producer-lease-expired" for e in final["events"])
+    assert client.get(final["download_url"]).status_code == 200
+
